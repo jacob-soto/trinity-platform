@@ -48,6 +48,44 @@ test.describe("Trinity Owner Portal — UI", () => {
     );
   });
 
+  test("AI_RECON radiogroup supports arrow-key navigation (WCAG ARIA radio pattern)", async ({
+    page,
+  }) => {
+    const naEast = page.getByTestId("ai-recon-tab-na-east");
+    const naWest = page.getByTestId("ai-recon-tab-na-west");
+    const euCent = page.getByTestId("ai-recon-tab-eu-central");
+
+    await naEast.focus();
+    await expect(naEast).toHaveAttribute("aria-checked", "true");
+    await expect(naEast).toHaveAttribute("tabindex", "0");
+    await expect(naWest).toHaveAttribute("tabindex", "-1");
+
+    await page.keyboard.press("ArrowRight");
+    await expect(naWest).toBeFocused();
+    await expect(naWest).toHaveAttribute("aria-checked", "true");
+    await expect(naEast).toHaveAttribute("aria-checked", "false");
+
+    await page.keyboard.press("ArrowRight");
+    await expect(euCent).toBeFocused();
+    await expect(euCent).toHaveAttribute("aria-checked", "true");
+
+    await page.keyboard.press("ArrowLeft");
+    await expect(naWest).toBeFocused();
+
+    await page.keyboard.press("Home");
+    await expect(naEast).toBeFocused();
+    await expect(naEast).toHaveAttribute("aria-checked", "true");
+
+    await page.keyboard.press("End");
+    const lastTab = page
+      .getByRole("radiogroup")
+      .filter({ hasText: "Region" })
+      .getByRole("radio")
+      .last();
+    await expect(lastTab).toBeFocused();
+    await expect(lastTab).toHaveAttribute("aria-checked", "true");
+  });
+
   test("manifest viewer can copy JSON to clipboard", async ({
     page,
     context,
