@@ -1,0 +1,78 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "$id": "https://trinity.internal/schemas/owner-portal.v1.json",
+  "title": "Trinity Owner Portal Manifest",
+  "description": "Configuration manifest for the Trinity Unified Owner Portal. Defines orchestration ports, failover behaviour, AI_RECON vector limits, and tenant isolation enforcement.",
+  "type": "object",
+  "required": [
+    "$schema",
+    "portalId",
+    "environment",
+    "orchestration",
+    "failoverStrategy",
+    "aiVectorRecon",
+    "tenantIsolation"
+  ],
+  "properties": {
+    "$schema": { "type": "string", "format": "uri" },
+    "portalId": { "type": "string", "minLength": 4 },
+    "environment": {
+      "type": "string",
+      "enum": ["production-core", "staging-core", "development-core"]
+    },
+    "orchestration": {
+      "type": "object",
+      "required": [
+        "primaryFrontendPort",
+        "systemApiPort",
+        "secureGatewayPort",
+        "syncIntervalMs"
+      ],
+      "properties": {
+        "primaryFrontendPort": { "type": "integer", "minimum": 1, "maximum": 65535 },
+        "systemApiPort": { "type": "integer", "minimum": 1, "maximum": 65535 },
+        "secureGatewayPort": { "type": "integer", "minimum": 1, "maximum": 65535 },
+        "syncIntervalMs": { "type": "integer", "minimum": 100 }
+      }
+    },
+    "failoverStrategy": {
+      "type": "object",
+      "required": ["onPort8080Disconnect", "maxQueueDepth", "retryBackoffFactor"],
+      "properties": {
+        "onPort8080Disconnect": {
+          "type": "string",
+          "enum": [
+            "DELEGATE_TO_GATEWAY_BUFFER",
+            "QUEUE_AND_DROP",
+            "HARD_FAIL"
+          ]
+        },
+        "maxQueueDepth": { "type": "integer", "minimum": 1 },
+        "retryBackoffFactor": { "type": "number", "minimum": 1.0 }
+      }
+    },
+    "aiVectorRecon": {
+      "type": "object",
+      "required": [
+        "engine",
+        "enforceServerSideProxy",
+        "allowedContextTokensPerNode",
+        "secureStorageId"
+      ],
+      "properties": {
+        "engine": { "type": "string" },
+        "enforceServerSideProxy": { "type": "boolean" },
+        "allowedContextTokensPerNode": { "type": "integer", "minimum": 1 },
+        "secureStorageId": { "type": "string" }
+      }
+    },
+    "tenantIsolation": {
+      "type": "object",
+      "required": ["enforceStrictRingArchitecture", "rootVerificationThumbprint"],
+      "properties": {
+        "enforceStrictRingArchitecture": { "type": "boolean" },
+        "rootVerificationThumbprint": { "type": "string", "minLength": 16 }
+      }
+    }
+  }
+}
