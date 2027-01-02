@@ -1,0 +1,161 @@
+name: Trinity isolated validation
+on:
+  push:
+    branches: [test/20270102/validation]
+    paths: ['.github/workflows/trinity-isolated-validation.yml']
+permissions: {}
+concurrency:
+  group: trinity-validation-20270102
+  cancel-in-progress: false
+jobs:
+  validate:
+    name: Validate ${{ matrix.lane }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: true
+      max-parallel: 1
+      matrix:
+        include:
+          - lane: react-dom
+            sha: 396e0bac8233cfb53b3a5ab0af65239fa88f10df
+            playwright: '1.49.0'
+          - lane: playwright
+            sha: f019c9a782f7c8292933dd5f7fbc4b48d788e65f
+            playwright: '1.66.1'
+          - lane: node-types
+            sha: 6a51d4cccc986810eb775d3cd5abcc64eb64f6ab
+            playwright: '1.49.0'
+    steps:
+      - name: Checkout reviewed immutable candidate
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: ${{ matrix.sha }}
+          persist-credentials: false
+          fetch-depth: 1
+          submodules: false
+          lfs: false
+      - name: Acquire locked dependencies and run offline regression suite
+        shell: bash
+        env:
+          EXPECTED_SHA: ${{ matrix.sha }}
+          LANE: ${{ matrix.lane }}
+          PLAYWRIGHT_VERSION: ${{ matrix.playwright }}
+          WORKFLOW_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$EXPECTED_SHA"
+          src="$(mktemp -d)"
+          image="trinity-qa-${LANE}:${GITHUB_RUN_ID}"
+          cid=""
+          cleanup() {
+            if [ -n "$cid" ]; then docker rm -f "$cid" >/dev/null 2>&1 || true; fi
+            docker image rm "$image" >/dev/null 2>&1 || true
+            rm -rf -- "$src"
+          }
+          trap cleanup EXIT
+          git archive HEAD | tar -x -C "$src"
+          export LOCK_SHA="$(sha256sum "$src/package-lock.json" | cut -d' ' -f1)"
+          python3 - "$src" "$PLAYWRIGHT_VERSION" <<'PY'
+          import json, pathlib, sys
+          root=pathlib.Path(sys.argv[1])
+          manifest=json.loads((root/'package.json').read_text())
+          lock=json.loads((root/'package-lock.json').read_text())
+          assert manifest['devDependencies']['@playwright/test']==sys.argv[2]
+          for pkg in lock['packages'].values():
+              if 'resolved' in pkg:
+                  assert pkg['resolved'].startswith('https://registry.npmjs.org/')
+                  assert pkg.get('integrity')
+          PY
+          base="mcr.microsoft.com/playwright:v${PLAYWRIGHT_VERSION}-noble"
+          docker pull "$base"
+          export BASE_DIGEST="$(docker image inspect --format '{{index .RepoDigests 0}}' "$base")"
+          test -n "$BASE_DIGEST"
+          cat > "$src/Dockerfile" <<'DOCKER'
+          ARG BASE_IMAGE
+          FROM ${BASE_IMAGE}
+          COPY --chown=pwuser:pwuser . /home/pwuser/project/
+          USER pwuser
+          WORKDIR /home/pwuser/project
+          RUN npm ci --ignore-scripts --no-audit --no-fund
+          DOCKER
+          docker build --build-arg "BASE_IMAGE=$BASE_DIGEST" --tag "$image" "$src"
+          cid="$(docker create --network none --cap-drop ALL --security-opt no-new-privileges --pids-limit 512 --cpus 2 --memory 4g --shm-size 512m --env CI=true --env NEXT_TELEMETRY_DISABLED=1 --entrypoint /bin/bash "$image" -euo pipefail -c '
+            node --version | tee /tmp/node-version.txt
+            npm --version | tee /tmp/npm-version.txt
+            npm run typecheck
+            npm run lint
+            npm run build
+            tar --exclude=.next/cache -czf /tmp/trinity-build.tar.gz .next
+            npm run test:e2e
+          ')"
+          docker start -a "$cid"
+          test "$(docker inspect --format '{{.State.ExitCode}}' "$cid")" = 0
+          mkdir -p "$RUNNER_TEMP/evidence"
+          docker cp "$cid:/tmp/trinity-build.tar.gz" "$RUNNER_TEMP/evidence/build.tar.gz"
+          docker cp "$cid:/tmp/node-version.txt" "$RUNNER_TEMP/evidence/node-version.txt"
+          docker cp "$cid:/tmp/npm-version.txt" "$RUNNER_TEMP/evidence/npm-version.txt"
+          test "$(stat -c %s "$RUNNER_TEMP/evidence/build.tar.gz")" -le 67108864
+          python3 - "$RUNNER_TEMP/evidence" <<'PY'
+          import hashlib, json, os, pathlib, sys
+          p=pathlib.Path(sys.argv[1])
+          h=hashlib.sha256()
+          with (p/'build.tar.gz').open('rb') as f:
+              for chunk in iter(lambda: f.read(1024*1024), b''): h.update(chunk)
+          e={'candidate_sha':os.environ['EXPECTED_SHA'],'lane':os.environ['LANE'],
+             'workflow_sha':os.environ['WORKFLOW_SHA'],'run_id':os.environ['GITHUB_RUN_ID'],
+             'lock_sha256':os.environ['LOCK_SHA'],'base_image_digest':os.environ['BASE_DIGEST'],
+             'node':(p/'node-version.txt').read_text().strip(),'npm':(p/'npm-version.txt').read_text().strip(),
+             'playwright':os.environ['PLAYWRIGHT_VERSION'],'build_sha256':h.hexdigest(),
+             'checks':['npm ci --ignore-scripts --no-audit --no-fund','npm run typecheck','npm run lint','npm run build','npm run test:e2e'],
+             'result':'passed','runtime_network':'none'}
+          (p/'evidence.json').write_text(json.dumps(e,indent=2)+'\n')
+          PY
+      - name: Upload only successful build and validation evidence
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: validation-${{ matrix.lane }}
+          path: ${{ runner.temp }}/evidence
+          if-no-files-found: error
+          retention-days: 1
+  attest:
+    name: Sign successful build evidence
+    needs: validate
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      actions: read
+      id-token: write
+      attestations: write
+    steps:
+      - name: Download evidence from this successful workflow run
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          pattern: validation-*
+          path: verified
+      - name: Check all three evidence files and archive hashes
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import hashlib, json, os, pathlib
+          expected={'react-dom':'396e0bac8233cfb53b3a5ab0af65239fa88f10df',
+                    'playwright':'f019c9a782f7c8292933dd5f7fbc4b48d788e65f',
+                    'node-types':'6a51d4cccc986810eb775d3cd5abcc64eb64f6ab'}
+          for lane, sha in expected.items():
+              p=pathlib.Path('verified')/('validation-'+lane)
+              e=json.loads((p/'evidence.json').read_text())
+              assert e['lane']==lane and e['candidate_sha']==sha
+              assert e['workflow_sha']==os.environ['GITHUB_SHA'] and e['run_id']==os.environ['GITHUB_RUN_ID']
+              assert e['result']=='passed' and e['runtime_network']=='none'
+              assert hashlib.sha256((p/'build.tar.gz').read_bytes()).hexdigest()==e['build_sha256']
+          PY
+      - name: Generate GitHub signed provenance
+        uses: actions/attest-build-provenance@977bb373ede98d70efdf65b84cb5f73e068dcc2a
+        with:
+          subject-path: |
+            verified/validation-*/build.tar.gz
+            verified/validation-*/evidence.json
